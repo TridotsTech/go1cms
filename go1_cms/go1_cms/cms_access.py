@@ -59,7 +59,9 @@ def allowed_projects(user=None):
 	granted = frappe.get_all(
 		"User Permission", filters={"user": user, "allow": "CMS Project"}, pluck="for_value", ignore_permissions=True
 	)
-	return sorted(set(members) | set(granted))
+	from go1_cms.agent import _paused
+
+	return sorted((set(members) | set(granted)) - _paused())   # a suspended website's builder is closed
 
 
 def can_access_project(project, user=None):

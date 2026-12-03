@@ -14,6 +14,7 @@ import json
 
 import frappe
 from frappe import _
+from werkzeug.exceptions import ServiceUnavailable
 
 from go1_cms import plan
 
@@ -21,6 +22,7 @@ STATUS_MAP = {"active": "Published", "published": "Published", "draft": "Draft",
 	"suspended": "Draft", "inactive": "Draft", "over_quota": "Draft", "archived": "Archived"}
 DOMAINS_KEY = "go1_cms_domains"
 DEFAULT_KEY = "go1_cms_default_project"
+PAUSED_KEY = "go1_cms_paused_projects"
 
 
 # ── access ───────────────────────────────────────────────────────────────────
@@ -102,6 +104,7 @@ def create_project(project_name, subdomain, owner_email=None, owner_name=None, e
 	doc.flags.ignore_permissions = True
 	doc.insert()
 	plan.remember_project(doc.name, entitlements)
+	_set_paused(doc.name, False)   # a deleted website's name can be used again
 	frappe.db.commit()
 	return {"project": doc.name, "slug": slug, "site_url": frappe.utils.get_url(), "app_version": _version()}
 
@@ -140,6 +143,25 @@ def adopt_owner_password(owner_email, password_hash):
 
 
 @frappe.whitelist(allow_guest=True)
+def set_project_member(project, email, access=None, full_name=None, password_hash=None):
+	"""Give `email` Editor access to `project` (creating the user if needed); access=None takes them off. Never touches an Owner."""
+	authorize()
+	name = _project(project).name
+	row = frappe.db.get_value("CMS Project Member", {"parent": name, "parenttype": "CMS Project", "parentfield": "members", "user": email}, ["name", "access"], as_dict=True)
+	if row and row.access == "Owner":
+		return {"project": name, "user": email, "access": "Owner"}
+	if not access:
+		if row:
+			frappe.delete_doc("CMS Project Member", row.name, ignore_permissions=True)
+		return {"project": name, "user": email, "access": None}
+	_ensure_user(email, full_name, password_hash)
+	from go1_cms.go1_cms.cms_access import add_member
+	add_member(name, email, "Editor")
+	frappe.db.commit()
+	return {"project": name, "user": email, "access": "Editor"}
+
+
+@frappe.whitelist(allow_guest=True)
 def set_project_status(project, status):
 	authorize()
 	doc = _project(project)
@@ -147,7 +169,19 @@ def set_project_status(project, status):
 	doc.flags.ignore_permissions = True
 	doc.save()
 	frappe.cache().delete_key(f"go1saas:preview:{project}")
+	# CMS Project.status cannot say this: a new website is "Draft" too
+	_set_paused(doc.name, str(status).lower() in ("suspended", "inactive", "archived"))
 	return {"project": project, "status": doc.status}
+
+
+def _paused():
+	return set(json.loads(frappe.db.get_global(PAUSED_KEY) or "[]"))
+
+
+def _set_paused(project, paused):
+	names = _paused()
+	if (project in names) != paused:
+		frappe.db.set_global(PAUSED_KEY, json.dumps(sorted(names ^ {project})))
 
 
 @frappe.whitelist(allow_guest=True)
@@ -244,6 +278,38 @@ def public_route(route, scope=None):
 	return route
 
 
+def _is_paused(host, path):
+	"""True when the page asked for belongs to a suspended website: by its own address, or by /<slug>/... on the main one."""
+	host = (host or "").split(":")[0].strip().lower().rstrip(".")
+	project = _domains().get(host)
+	if not project and "go1saas" in frappe.get_installed_apps():
+		from go1saas import hosting
+
+		found = hosting.resolve_project_from_hostname(host)
+		if found:
+			if found.get("status") == "suspended":
+				return True
+			project = found["project"]
+	paused = _paused()
+	if not project:
+		slug = (path or "").strip("/").split("/")[0]
+		project = paused and slug and frappe.db.get_value("CMS Project", {"project_slug": slug})
+	return project in paused
+
+
+def _refuse_paused(request, host):
+	"""Answer 503 for a suspended website's pages and builder. Sign-in, API and assets stay reachable."""
+	from cms_frontend.not_found import is_reserved
+
+	path = request.path or "/"
+	if path.startswith("/api/method/go1_cms.go1_cms.api.get_page_content"):
+		path = frappe.local.form_dict.get("route") or ""
+	elif is_reserved(path) and path.rstrip("/") != "/cms" and not path.startswith("/cms/"):
+		return
+	if _is_paused(host, path):
+		raise ServiceUnavailable(_("This website is paused."))
+
+
 def route_custom_domain(host=None):
 	"""cms_host_provider hook (cms_frontend.extensions.before_request): on a website's own address
 	(<slug>.<platform domain> or its custom domain) scope the request to that website. The page's route gets the
@@ -251,6 +317,7 @@ def route_custom_domain(host=None):
 	request = getattr(frappe.local, "request", None)
 	if not request:
 		return None
+	_refuse_paused(request, host or request.host)
 	found = resolve_hostname(host or request.host)
 	if not found:
 		return None
