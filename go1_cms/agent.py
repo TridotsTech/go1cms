@@ -411,5 +411,8 @@ def sso(token=None):
 
 	frappe.local.login_manager = LoginManager()
 	frappe.local.login_manager.login_as(payload["u"])
+	# a stale sid in the browser marks the cookies for deletion, which would wipe the new session's cookies too
+	jar = frappe.local.cookie_manager
+	jar.to_delete = [k for k in jar.to_delete if k not in jar.cookies]
 	frappe.local.response["type"] = "redirect"
 	frappe.local.response["location"] = "/cms/pages" + (f"?project={frappe.utils.quote(payload['p'])}" if payload.get("p") else "")
