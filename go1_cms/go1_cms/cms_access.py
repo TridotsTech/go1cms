@@ -102,6 +102,48 @@ def require_page_route(route):
 	require_page(name)
 
 
+def require_section(section_name):
+	"""A Page Section has no project of its own: it belongs to whichever page lists it (Mobile Page Section).
+
+	Editors only; System Managers may open every section. Everyone else needs access to the project of a
+	Web Page Builder page that lists the section. A section on a Header or Footer Component is a shared
+	library record (no project), like require_page treats components. A section on no page yet is for the
+	user who created it. A name that is not a Page Section (a Section Template, or nothing) is not
+	project-scoped, so it passes. AUZ-04: section endpoints used to answer for any section of any tenant.
+	"""
+	require_editor()
+	if sees_all_projects():
+		return
+	owner = frappe.db.get_value("Page Section", section_name, "owner") if section_name else None
+	if owner is None:
+		return
+	rows = frappe.db.sql("select parent, parenttype from `tabMobile Page Section` where section=%s", section_name)
+	if not rows:
+		if owner == _user():
+			return
+		deny(_("You do not have access to this section."))
+	for parent, parenttype in rows:
+		if parenttype != "Web Page Builder":
+			return
+		if can_access_project(frappe.db.get_value("Web Page Builder", parent, "project")):
+			return
+	deny(_("You do not have access to this section."))
+
+
+def require_section_row(row_name):
+	"""Same as require_section, for the id of a Mobile Page Section row (the section as placed on one page)."""
+	require_editor()
+	if sees_all_projects():
+		return
+	row = frappe.db.get_value("Mobile Page Section", row_name, ["parent", "parenttype", "section"], as_dict=True) if row_name else None
+	if not row:
+		return
+	if row.parenttype == "Web Page Builder":
+		require_page(row.parent)
+	elif row.parenttype not in ("Header Component", "Footer Component"):
+		require_section(row.section)
+
+
 def is_project_owner(project, user=None):
 	user = _user(user)
 	if sees_all_projects(user):
